@@ -14,7 +14,8 @@ from urllib.parse import urlparse
 import docker
 from dotenv import load_dotenv
 
-from engines import Engine, get_all_engines  # <- rename 'engines' to your module's filename
+from engines import Engine, get_all_engines
+from tournament import save_tournament_result
 
 load_dotenv()
 
@@ -34,6 +35,9 @@ IMAGE_BY_LANGUAGE = {
     "java": "eclipse-temurin:21-jre",
     "node": "node:22-slim",
     "javascript": "node:22-slim",
+    "cpp": "gcc:14",
+    "c++": "gcc:14",
+    "c": "gcc:14",
 }
 
 
@@ -173,11 +177,15 @@ def build_fastchess_command(sandboxes: list[Sandbox]) -> list[str]:
     return cmd
 
 
-def print_standings(pgn_path: str):
+import os
+import re
+from collections import defaultdict
+
+
+def print_standings(pgn_path: str) -> str:
     """Summarise results from the PGN fastchess wrote."""
     if not os.path.exists(pgn_path):
-        print("No PGN found; skipping standings.")
-        return
+        return "No PGN found; skipping standings."
 
     stats = defaultdict(lambda: {"pts": 0.0, "w": 0, "d": 0, "l": 0})
     white = black = None
@@ -201,11 +209,17 @@ def print_standings(pgn_path: str):
                         stats[p]["pts"] += 0.5; stats[p]["d"] += 1
                 white = black = None
 
-    print("\n=== Final standings ===")
-    print(f"{'#':<3}{'Engine':<40}{'Pts':>7}{'W':>5}{'D':>5}{'L':>5}")
+    lines = [
+        "",
+        "=== Final standings ===",
+        f"{'#':<3}{'Engine':<40}{'Pts':>7}{'W':>5}{'D':>5}{'L':>5}",
+    ]
     ranked = sorted(stats.items(), key=lambda kv: kv[1]["pts"], reverse=True)
     for i, (name, s) in enumerate(ranked, 1):
-        print(f"{i:<3}{name:<40}{s['pts']:>7.1f}{s['w']:>5}{s['d']:>5}{s['l']:>5}")
+        lines.append(
+            f"{i:<3}{name:<40}{s['pts']:>7.1f}{s['w']:>5}{s['d']:>5}{s['l']:>5}"
+        )
+    return "\n".join(lines)
 
 
 def main():
@@ -247,7 +261,16 @@ def main():
         except KeyboardInterrupt:
             print("\nInterrupted; cleaning up containers.")
 
-        print_standings(PGN_OUT)
+        standings = print_standings(PGN_OUT)
+        tournament_id = save_tournament_result(
+           PGN_OUT,
+            standings,
+            [sb.engine.id for sb in sandboxes],
+            TIME_CONTROL,
+            ROUNDS,
+        )
+        print(standings)
+        print(f"Saved tournament {tournament_id}")
 
 
 if __name__ == "__main__":

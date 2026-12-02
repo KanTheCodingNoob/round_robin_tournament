@@ -1,0 +1,304 @@
+{
+    "resign": {
+        "move_count": 1,
+        "score": 0,
+        "twosided": false,
+        "enabled": false
+    },
+    "draw": {
+        "move_number": 0,
+        "move_count": 1,
+        "score": 0,
+        "enabled": false
+    },
+    "maxmoves": {
+        "move_count": 1,
+        "enabled": false
+    },
+    "tb_adjudication": {
+        "syzygy_dirs": "",
+        "max_pieces": 0,
+        "ignore_50_move_rule": false,
+        "enabled": false
+    },
+    "opening": {
+        "file": "",
+        "format": 2,
+        "order": 1,
+        "plies": -1,
+        "start": 1
+    },
+    "pgn": {
+        "additional_lines_rgx": [],
+        "event_name": "Fastchess Tournament",
+        "site": "?",
+        "file": "tournament.pgn",
+        "notation": 0,
+        "append_file": true,
+        "track_nodes": false,
+        "track_seldepth": false,
+        "track_nps": false,
+        "track_hashfull": false,
+        "track_tbhits": false,
+        "track_timeleft": false,
+        "track_latency": false,
+        "track_pv": false,
+        "min": false,
+        "crc": false
+    },
+    "epd": {
+        "file": "",
+        "append_file": true
+    },
+    "sprt": {
+        "alpha": 0.0,
+        "beta": 0.0,
+        "elo0": 0.0,
+        "elo1": 0.0,
+        "model": "normalized",
+        "enabled": false
+    },
+    "config_name": "config.json",
+    "output": 0,
+    "seed": 1914534924645153259,
+    "variant": 0,
+    "type": 0,
+    "gauntlet_seeds": 1,
+    "ratinginterval": 10,
+    "scoreinterval": 1,
+    "wait": 0,
+    "autosaveinterval": 20,
+    "games": 2,
+    "rounds": 1,
+    "concurrency": 4,
+    "force_concurrency": false,
+    "recover": false,
+    "noswap": false,
+    "reverse": false,
+    "report_penta": true,
+    "affinity": false,
+    "check_mate_pvs": false,
+    "show_latency": false,
+    "log": {
+        "file": "",
+        "level": 3,
+        "append_file": true,
+        "compress": false,
+        "realtime": true,
+        "engine_coms": false
+    },
+    "engines": [
+        {
+            "name": "team_alpha-alpha_engine",
+            "dir": "",
+            "cmd": "docker",
+            "args": "exec -i rr-1-0abd5e82 /tmp/engine/stockfish",
+            "restart": false,
+            "options": [],
+            "limit": {
+                "tc": {
+                    "increment": 100,
+                    "fixed_time": 0,
+                    "time": 10000,
+                    "moves": 0,
+                    "timemargin": 0
+                },
+                "nodes": 0,
+                "plies": 0
+            },
+            "variant": 0
+        },
+        {
+            "name": "team_bravo-bravo_engine",
+            "dir": "",
+            "cmd": "docker",
+            "args": "exec -i rr-2-c6e4c93d /tmp/engine/stockfish",
+            "restart": false,
+            "options": [],
+            "limit": {
+                "tc": {
+                    "increment": 100,
+                    "fixed_time": 0,
+                    "time": 10000,
+                    "moves": 0,
+                    "timemargin": 0
+                },
+                "nodes": 0,
+                "plies": 0
+            },
+            "variant": 0
+        },
+        {
+            "name": "team_charlie-charlie_engine",
+            "dir": "",
+            "cmd": "docker",
+            "args": "exec -i rr-3-f137f108 /tmp/engine/stockfish",
+            "restart": false,
+            "options": [],
+            "limit": {
+                "tc": {
+                    "increment": 100,
+                    "fixed_time": 0,
+                    "time": 10000,
+                    "moves": 0,
+                    "timemargin": 0
+                },
+                "nodes": 0,
+                "plies": 0
+            },
+            "variant": 0
+        },
+        {
+            "name": "team_delta-delta_engine",
+            "dir": "",
+            "cmd": "docker",
+            "args": "exec -i rr-4-04ad2e3d /tmp/engine/stockfish",
+            "restart": false,
+            "options": [],
+            "limit": {
+                "tc": {
+                    "increment": 100,
+                    "fixed_time": 0,
+                    "time": 10000,
+                    "moves": 0,
+                    "timemargin": 0
+                },
+                "nodes": 0,
+                "plies": 0
+            },
+            "variant": 0
+        },
+        {
+            "name": "team_echo-echo_engine",
+            "dir": "",
+            "cmd": "docker",
+            "args": "exec -i rr-5-6e1fe337 /tmp/engine/stockfish",
+            "restart": false,
+            "options": [],
+            "limit": {
+                "tc": {
+                    "increment": 100,
+                    "fixed_time": 0,
+                    "time": 10000,
+                    "moves": 0,
+                    "timemargin": 0
+                },
+                "nodes": 0,
+                "plies": 0
+            },
+            "variant": 0
+        }
+    ],
+    "stats": {
+        "team_delta-delta_engine vs team_echo-echo_engine": {
+            "wins": 0,
+            "losses": 0,
+            "draws": 2,
+            "penta_WW": 0,
+            "penta_WD": 0,
+            "penta_WL": 0,
+            "penta_DD": 1,
+            "penta_LD": 0,
+            "penta_LL": 0
+        },
+        "team_charlie-charlie_engine vs team_echo-echo_engine": {
+            "wins": 0,
+            "losses": 0,
+            "draws": 2,
+            "penta_WW": 0,
+            "penta_WD": 0,
+            "penta_WL": 0,
+            "penta_DD": 1,
+            "penta_LD": 0,
+            "penta_LL": 0
+        },
+        "team_bravo-bravo_engine vs team_echo-echo_engine": {
+            "wins": 0,
+            "losses": 0,
+            "draws": 2,
+            "penta_WW": 0,
+            "penta_WD": 0,
+            "penta_WL": 0,
+            "penta_DD": 1,
+            "penta_LD": 0,
+            "penta_LL": 0
+        },
+        "team_bravo-bravo_engine vs team_delta-delta_engine": {
+            "wins": 0,
+            "losses": 0,
+            "draws": 2,
+            "penta_WW": 0,
+            "penta_WD": 0,
+            "penta_WL": 0,
+            "penta_DD": 1,
+            "penta_LD": 0,
+            "penta_LL": 0
+        },
+        "team_charlie-charlie_engine vs team_delta-delta_engine": {
+            "wins": 1,
+            "losses": 0,
+            "draws": 1,
+            "penta_WW": 0,
+            "penta_WD": 1,
+            "penta_WL": 0,
+            "penta_DD": 0,
+            "penta_LD": 0,
+            "penta_LL": 0
+        },
+        "team_bravo-bravo_engine vs team_charlie-charlie_engine": {
+            "wins": 0,
+            "losses": 0,
+            "draws": 2,
+            "penta_WW": 0,
+            "penta_WD": 0,
+            "penta_WL": 0,
+            "penta_DD": 1,
+            "penta_LD": 0,
+            "penta_LL": 0
+        },
+        "team_alpha-alpha_engine vs team_delta-delta_engine": {
+            "wins": 0,
+            "losses": 0,
+            "draws": 2,
+            "penta_WW": 0,
+            "penta_WD": 0,
+            "penta_WL": 0,
+            "penta_DD": 1,
+            "penta_LD": 0,
+            "penta_LL": 0
+        },
+        "team_alpha-alpha_engine vs team_echo-echo_engine": {
+            "wins": 0,
+            "losses": 0,
+            "draws": 2,
+            "penta_WW": 0,
+            "penta_WD": 0,
+            "penta_WL": 0,
+            "penta_DD": 1,
+            "penta_LD": 0,
+            "penta_LL": 0
+        },
+        "team_alpha-alpha_engine vs team_charlie-charlie_engine": {
+            "wins": 0,
+            "losses": 0,
+            "draws": 2,
+            "penta_WW": 0,
+            "penta_WD": 0,
+            "penta_WL": 0,
+            "penta_DD": 1,
+            "penta_LD": 0,
+            "penta_LL": 0
+        },
+        "team_alpha-alpha_engine vs team_bravo-bravo_engine": {
+            "wins": 0,
+            "losses": 0,
+            "draws": 2,
+            "penta_WW": 0,
+            "penta_WD": 0,
+            "penta_WL": 0,
+            "penta_DD": 1,
+            "penta_LD": 0,
+            "penta_LL": 0
+        }
+    }
+}
