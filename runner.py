@@ -1,0 +1,222 @@
+"""Per-game runner for the Antler chess tournament.
+
+`main.py` plays a whole round robin in one fastchess run and saves one
+`tournaments` row. The event needs one database row per game instead: the
+backend decides who plays whom and with which colour (round robin, then the
+knockout finals with replays after draws), the frontend replays each game, and
+the Stockfish grader analyses each game. So this loop:
+
+    1. claims the oldest `scheduled` row in `games`
+    2. looks up both players' bots in `engines`
+    3. starts one sandbox per bot (the same `Sandbox` as main.py)
+    4. runs fastchess for exactly that game, colours as scheduled
+    5. writes result, termination and PGN back, status `played`
+
+Run several copies to play several games at once; claiming is safe across them.
+
+    uv run runner.py            # loop forever
+    uv run runner.py --once     # play at most one game, then exit
+
+Settings (.env): DB_URI, FASTCHESS_BIN, TIME_CONTROL, OPENINGS_FILE,
+OPENINGS_FORMAT, plus GAME_TIMEOUT (seconds, default 900), STALE_MINUTES
+(default 30) and POLL_SECONDS (default 2).
+"""
+
+import argparse
+import io
+import logging
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from contextlib import ExitStack
+
+import chess
+import chess.pgn
+import docker
+
+import games
+from engines import Engine
+from main import FASTCHESS_BIN, OPENINGS_FILE, OPENINGS_FORMAT, TIME_CONTROL, Sandbox, display_name
+
+GAME_TIMEOUT = int(os.getenv("GAME_TIMEOUT", "900"))
+STALE_MINUTES = int(os.getenv("STALE_MINUTES", "30"))
+POLL_SECONDS = float(os.getenv("POLL_SECONDS", "2"))
+
+log = logging.getLogger("runner")
+
+
+class GameError(Exception):
+    """The game could not be run. Not the bots' fault; the game is marked `error`."""
+
+
+# --------------------------------------------------------------------------- #
+# fastchess
+# --------------------------------------------------------------------------- #
+
+def fastchess_command(fastchess: str, white_args: list[str], black_args: list[str], pgn_path: str) -> list[str]:
+    """One game. The first engine plays white; -noswap keeps it that way."""
+    cmd = [
+        fastchess, *white_args, *black_args,
+        "-each", f"tc={TIME_CONTROL}",
+        "-rounds", "1",
+        "-games", "1",
+        "-noswap",
+        "-concurrency", "1",
+        "-pgnout", f"file={pgn_path}", "timeleft=true",
+    ]
+    if OPENINGS_FILE:
+        cmd += ["-openings", f"file={os.path.abspath(OPENINGS_FILE)}", f"format={OPENINGS_FORMAT}", "order=random"]
+    return cmd
+
+
+# fastchess [Termination] tag -> what the site shows.
+TERMINATIONS = {
+    "time forfeit": "timeout",
+    "illegal move": "illegal move",
+    "abandoned": "crashed or stopped responding",
+    "adjudication": "adjudication",
+}
+
+
+def termination(tag: str, board: chess.Board) -> str:
+    tag = tag.strip().lower()
+    if tag in TERMINATIONS:
+        return TERMINATIONS[tag]
+    if board.is_checkmate():
+        return "checkmate"
+    if board.is_stalemate():
+        return "stalemate"
+    if board.is_insufficient_material():
+        return "insufficient material"
+    if board.is_repetition(3):
+        return "threefold repetition"
+    if board.halfmove_clock >= 100:
+        return "fifty-move rule"
+    return tag or "unknown"
+
+
+TIME_LEFT = re.compile(r"\btl=(\d+(?:\.\d+)?)s\b")
+
+
+def clock(seconds: float) -> str:
+    """[%clk] value, H:MM:SS.s"""
+    tenths = round(seconds * 10)
+    h, rest = divmod(tenths, 36000)
+    m, rest = divmod(rest, 600)
+    s, t = divmod(rest, 10)
+    return f"{h}:{m:02d}:{s:02d}.{t}"
+
+
+def add_clocks(game: chess.pgn.Game) -> None:
+    """Turn fastchess's `tl=9.488s` into `[%clk 0:00:09.5]`, which the replay reads."""
+    for node in game.mainline():
+        m = TIME_LEFT.search(node.comment)
+        if m:
+            node.comment = f"[%clk {clock(float(m.group(1)))}] {node.comment}".strip()
+
+
+def read_result(pgn_text: str, white_name: str, black_name: str) -> tuple[str, str, str]:
+    """(result, termination, pgn) from fastchess's PGN for one game."""
+    game = chess.pgn.read_game(io.StringIO(pgn_text))
+    if game is None:
+        raise GameError("fastchess wrote no game")
+    white, black = game.headers.get("White"), game.headers.get("Black")
+    if (white, black) != (white_name, black_name):
+        raise GameError(f"colours came out wrong: {white} v {black}")
+    result = game.headers.get("Result", "*")
+    if result not in ("1-0", "0-1", "1/2-1/2"):
+        raise GameError(f"game did not finish ({game.headers.get('Termination', 'no result')})")
+    board = game.end().board()
+    add_clocks(game)
+    exported = game.accept(chess.pgn.StringExporter(headers=True, variations=False, comments=True))
+    return result, termination(game.headers.get("Termination", ""), board), exported
+
+
+# --------------------------------------------------------------------------- #
+# one game
+# --------------------------------------------------------------------------- #
+
+def play(client: docker.DockerClient, white: Engine, black: Engine) -> tuple[str, str, str]:
+    """Play white v black in two sandboxes. Returns (result, termination, pgn)."""
+    fastchess = shutil.which(FASTCHESS_BIN)
+    if fastchess is None:
+        raise GameError(f"fastchess not found ('{FASTCHESS_BIN}')")
+    if display_name(white) == display_name(black):
+        raise GameError("both players have the same engine name")
+    with ExitStack() as stack, tempfile.TemporaryDirectory(prefix="game-") as tmp:
+        try:
+            sandboxes = [stack.enter_context(Sandbox(client, e)) for e in (white, black)]
+        except Exception as exc:  # missing binary, SHA mismatch, Docker error
+            raise GameError(f"sandbox failed: {exc}") from exc
+        pgn_path = os.path.join(tmp, "game.pgn")
+        cmd = fastchess_command(fastchess, sandboxes[0].fastchess_args(), sandboxes[1].fastchess_args(), pgn_path)
+        log.info("running: %s", " ".join(cmd))
+        try:
+            # cwd=tmp so fastchess's autosaved config.json doesn't pile up here.
+            proc = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True, timeout=GAME_TIMEOUT, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise GameError(f"fastchess took longer than {GAME_TIMEOUT}s") from exc
+        if not os.path.exists(pgn_path):
+            tail = (proc.stdout + proc.stderr).strip()[-300:]
+            raise GameError(f"fastchess exited {proc.returncode} without a game: {tail}")
+        with open(pgn_path) as f:
+            pgn_text = f.read()
+    return read_result(pgn_text, display_name(white), display_name(black))
+
+
+def run_once(conn, play_fn) -> bool:
+    """Play at most one game. Returns False when nothing was waiting."""
+    claimed = games.claim_next(conn)
+    if claimed is None:
+        return False
+    game_id, white_id, black_id = claimed
+    log.info("game %s: claimed", game_id)
+    try:
+        white, black = games.engine_for(conn, white_id), games.engine_for(conn, black_id)
+        missing = [str(pid) for pid, e in ((white_id, white), (black_id, black)) if e is None]
+        if missing:
+            raise GameError(f"no engine for participant {', '.join(missing)}")
+        result, how, pgn = play_fn(white, black)
+    except GameError as exc:
+        log.warning("game %s: error: %s", game_id, exc)
+        games.save_error(conn, game_id, str(exc))
+        return True
+    except Exception as exc:
+        log.exception("game %s: crashed", game_id)
+        games.save_error(conn, game_id, f"runner crashed: {exc}")
+        return True
+    games.save_played(conn, game_id, result, how, pgn)
+    log.info("game %s: %s (%s)", game_id, result, how)
+    return True
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--once", action="store_true", help="play at most one game, then exit")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+    client = docker.from_env()
+    client.ping()  # fail fast if Docker isn't running
+
+    def play_fn(w, b):
+        return play(client, w, b)
+
+    with games.connect() as conn:
+        while True:
+            # Games left `running` by a runner that died go back in the queue.
+            requeued = games.requeue_stale(conn, STALE_MINUTES)
+            if requeued:
+                log.info("put %s stale game(s) back in the queue", requeued)
+            played = run_once(conn, play_fn)
+            if args.once:
+                return
+            if not played:
+                time.sleep(POLL_SECONDS)
+
+
+if __name__ == "__main__":
+    main()
