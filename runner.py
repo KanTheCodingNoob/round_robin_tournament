@@ -12,14 +12,17 @@ the Stockfish grader analyses each game. So this loop:
     4. runs fastchess for exactly that game, colours as scheduled
     5. writes result, termination and PGN back, status `played`
 
-Run several copies to play several games at once; claiming is safe across them.
+`--parallel N` plays N games at once, one thread per game slot. Each game
+still gets its own two sandboxes and one fastchess process, and claiming is
+safe across threads and across separate runner processes or machines.
 
-    uv run runner.py            # loop forever
-    uv run runner.py --once     # play at most one game, then exit
+    uv run runner.py --parallel 16   # the event: 1140 round robin games in ~40 min
+    uv run runner.py                 # one game at a time
+    uv run runner.py --once          # each slot plays at most one game, then exit
 
 Settings (.env): DB_URI, FASTCHESS_BIN, TIME_CONTROL, OPENINGS_FILE,
-OPENINGS_FORMAT, plus GAME_TIMEOUT (seconds, default 900), STALE_MINUTES
-(default 30) and POLL_SECONDS (default 2).
+OPENINGS_FORMAT, plus PARALLEL (default 1), GAME_TIMEOUT (seconds, default
+900), STALE_MINUTES (default 30) and POLL_SECONDS (default 2).
 """
 
 import argparse
@@ -30,12 +33,13 @@ import re
 import shutil
 import subprocess
 import tempfile
-import time
+import threading
 from contextlib import ExitStack
 
 import chess
 import chess.pgn
 import docker
+import psycopg
 
 import games
 from engines import Engine
@@ -193,29 +197,67 @@ def run_once(conn, play_fn) -> bool:
     return True
 
 
+def run_worker(play_fn, once: bool, stop: threading.Event) -> None:
+    """One game slot: claim, play, repeat. Reconnects if the database drops."""
+    while not stop.is_set():
+        try:
+            with games.connect() as conn:
+                while not stop.is_set():
+                    # Games left `running` by a runner that died go back in the queue.
+                    requeued = games.requeue_stale(conn, STALE_MINUTES)
+                    if requeued:
+                        log.info("put %s stale game(s) back in the queue", requeued)
+                    played = run_once(conn, play_fn)
+                    if once:
+                        return
+                    if not played:
+                        stop.wait(POLL_SECONDS)
+        except psycopg.Error:
+            log.exception("database error, reconnecting in 5 s")
+            stop.wait(5)
+
+
+def run_pool(parallel: int, once: bool, make_play) -> None:
+    """Play up to `parallel` games at once, one thread per game slot.
+
+    Every slot claims its own game, so the knockout still goes one game at a
+    time: the backend only schedules the next game once a result is in.
+    """
+    stop = threading.Event()
+    threads = [
+        threading.Thread(target=run_worker, args=(make_play(), once, stop), name=f"slot-{i + 1}", daemon=True)
+        for i in range(parallel)
+    ]
+    for t in threads:
+        t.start()
+    try:
+        while any(t.is_alive() for t in threads):
+            for t in threads:
+                t.join(timeout=0.5)
+    except KeyboardInterrupt:
+        log.info("stopping; games in progress go back in the queue after %s min", STALE_MINUTES)
+        stop.set()
+
+
+def docker_play():
+    """A play function with its own Docker client, one per game slot."""
+    client = docker.from_env()
+    return lambda white, black: play(client, white, black)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--once", action="store_true", help="play at most one game, then exit")
+    parser.add_argument("--once", action="store_true", help="each slot plays at most one game, then exits")
+    parser.add_argument("--parallel", type=int, default=int(os.getenv("PARALLEL", "1")),
+                        help="games to play at once (default 1, or PARALLEL in .env)")
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if args.parallel < 1:
+        parser.error("--parallel must be 1 or more")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(threadName)s %(levelname)s %(message)s")
 
-    client = docker.from_env()
-    client.ping()  # fail fast if Docker isn't running
-
-    def play_fn(w, b):
-        return play(client, w, b)
-
-    with games.connect() as conn:
-        while True:
-            # Games left `running` by a runner that died go back in the queue.
-            requeued = games.requeue_stale(conn, STALE_MINUTES)
-            if requeued:
-                log.info("put %s stale game(s) back in the queue", requeued)
-            played = run_once(conn, play_fn)
-            if args.once:
-                return
-            if not played:
-                time.sleep(POLL_SECONDS)
+    docker.from_env().ping()  # fail fast if Docker isn't running
+    log.info("playing up to %s game(s) at once", args.parallel)
+    run_pool(args.parallel, args.once, docker_play)
 
 
 if __name__ == "__main__":

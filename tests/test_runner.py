@@ -132,3 +132,43 @@ def test_run_once_runner_crash_is_an_error(db):
     runner.run_once(FakeConn(), boom)
     assert db["saved"] is None
     assert db["error"] == (7, "runner crashed: docker went away")
+
+
+def test_pool_plays_games_at_the_same_time(monkeypatch):
+    import contextlib
+    import threading
+    import time
+
+    queue = [(i, 1, 2) for i in range(1, 9)]
+    lock = threading.Lock()
+    saved, live, peak = [], [0], [0]
+
+    def claim(conn):
+        with lock:
+            return queue.pop(0) if queue else None
+
+    monkeypatch.setattr(runner.games, "connect", lambda: contextlib.nullcontext("conn"))
+    monkeypatch.setattr(runner.games, "requeue_stale", lambda conn, minutes: 0)
+    monkeypatch.setattr(runner.games, "claim_next", claim)
+    monkeypatch.setattr(runner.games, "engine_for", lambda conn, pid: f"bot{pid}")
+    monkeypatch.setattr(runner.games, "save_played", lambda conn, gid, *row: saved.append(gid))
+
+    def make_play():
+        def play(w, b):
+            with lock:
+                live[0] += 1
+                peak[0] = max(peak[0], live[0])
+            time.sleep(0.2)
+            with lock:
+                live[0] -= 1
+            return "1-0", "checkmate", "pgn"
+        return play
+
+    started = time.monotonic()
+    # once=True: every slot plays one game and stops, so two rounds of the pool
+    # play all eight games.
+    runner.run_pool(4, True, make_play)
+    runner.run_pool(4, True, make_play)
+    assert sorted(saved) == list(range(1, 9))
+    assert peak[0] == 4
+    assert time.monotonic() - started < 1.5  # 8 x 0.2 s one at a time would be 1.6 s
