@@ -1,8 +1,11 @@
-drop table if exists tournament_engines cascade;
-drop table if exists engines cascade;
-drop table if exists tournaments cascade;
+-- Safe to run more than once: nothing is dropped. The backend's upload worker
+-- fills `engines` as bots pass their checks, so dropping it would wipe every
+-- uploaded bot. To start from scratch on purpose, drop the tables by hand.
+--
+-- The `games` and `participants` tables the per-game runner (runner.py) uses
+-- are created by the backend (antler-chess-platform/backend), not here.
 
-create table engines (
+create table if not exists engines (
   id           bigserial primary key,
   team_name    text not null,
   engine_name  text not null,
@@ -15,7 +18,7 @@ create table engines (
   unique (team_name, engine_name)
 );
 
-create table tournaments (
+create table if not exists tournaments (
   id         bigserial primary key,
   status     text not null default 'queued',      -- queued | building | running | done | failed
   tc         text not null default '10+0.1',
@@ -28,9 +31,9 @@ create table tournaments (
   finished_at timestamptz
 );
 
-create table tournament_engines (
+create table if not exists tournament_engines (
   tournament_id bigint references tournaments(id),
   engine_id     bigint references engines(id),
   primary key (tournament_id, engine_id)
 );
-create index on tournaments (status, created_at);
+create index if not exists tournaments_status_created_at_idx on tournaments (status, created_at);
