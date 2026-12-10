@@ -8,8 +8,8 @@ them. Column meanings are in backend/README.md, "The games table".
 
 `error` is only for games that could not be run at all (missing engine,
 Docker failure, fastchess crash). A bot that crashes, hangs or plays an
-illegal move just loses, and the game is `played`. An admin can rerun `error`
-games from the dashboard.
+illegal move just loses (see referee.py), and the game is `played`. An admin
+can rerun `error` games from the dashboard.
 
 The backend stores naive UTC timestamps, so every time written here is
 `now() at time zone 'utc'`, never plain `now()`.

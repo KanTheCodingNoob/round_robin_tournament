@@ -3,8 +3,12 @@
     uv run --with pytest pytest
 """
 
+import contextlib
 import sys
+import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import chess
 import pytest
@@ -12,93 +16,20 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import runner  # noqa: E402
-
-# Shaped like fastchess's output with `-pgnout timeleft=true`.
-FOOLS_MATE = """[Event "Fastchess Tournament"]
-[Site "?"]
-[Date "2026.12.03"]
-[Round "1"]
-[White "ana-ana_bot"]
-[Black "ben-ben_bot"]
-[Result "0-1"]
-[GameDuration "00:00:01"]
-[PlyCount "4"]
-[Termination "normal"]
-[TimeControl "10+0.1"]
-
-1. f3 {+0.10/5 0.120s, tl=9.980s} e5 {-0.20/6 0.130s, tl=9.970s}
-2. g4 {+0.00/4 0.100s, tl=9.980s} Qh4# {+M1/1 0.010s, tl=10.090s, Black mates} 0-1
-"""
-
-
-def test_reads_result_and_termination():
-    result, how, pgn = runner.read_result(FOOLS_MATE, "ana-ana_bot", "ben-ben_bot")
-    assert result == "0-1"
-    assert how == "checkmate"
-    assert "Qh4#" in pgn
-
-
-def test_time_left_becomes_clk_comments():
-    _, _, pgn = runner.read_result(FOOLS_MATE, "ana-ana_bot", "ben-ben_bot")
-    assert "{ [%clk 0:00:10.0] +0.10/5 0.120s, tl=9.980s }" in pgn
-    assert "{ [%clk 0:00:10.1] +M1/1 0.010s, tl=10.090s, Black mates }" in pgn
-    assert pgn.count("[%clk ") == 4
-
-
-def test_clock_format():
-    assert runner.clock(9.488) == "0:00:09.5"
-    assert runner.clock(75.0) == "0:01:15.0"
-    assert runner.clock(3725.3) == "1:02:05.3"
-
-
-@pytest.mark.parametrize(("tag", "expected"), [
-    ("time forfeit", "timeout"),
-    ("illegal move", "illegal move"),
-    ("abandoned", "crashed or stopped responding"),
-    ("adjudication", "adjudication"),
-])
-def test_fastchess_terminations(tag, expected):
-    assert runner.termination(tag, chess.Board()) == expected
-
-
-def test_draw_terminations_come_from_the_board():
-    stalemate = chess.Board("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1")
-    assert runner.termination("normal", stalemate) == "stalemate"
-    bare_kings = chess.Board("8/8/8/4k3/8/8/8/4K3 w - - 0 1")
-    assert runner.termination("normal", bare_kings) == "insufficient material"
-    fifty = chess.Board("8/8/8/4k3/8/8/3R4/4K3 w - - 100 80")
-    assert runner.termination("normal", fifty) == "fifty-move rule"
-
-
-def test_wrong_colours_are_an_error():
-    with pytest.raises(runner.GameError, match="colours"):
-        runner.read_result(FOOLS_MATE, "ben-ben_bot", "ana-ana_bot")
-
-
-def test_unfinished_game_is_an_error():
-    unfinished = FOOLS_MATE.replace('[Result "0-1"]', '[Result "*"]').replace(" 0-1\n", " *\n")
-    unfinished = unfinished.replace('"normal"', '"unterminated"')
-    with pytest.raises(runner.GameError, match="did not finish"):
-        runner.read_result(unfinished, "ana-ana_bot", "ben-ben_bot")
-
-
-def test_empty_pgn_is_an_error():
-    with pytest.raises(runner.GameError):
-        runner.read_result("", "a", "b")
-
+from referee import Record  # noqa: E402
 
 def test_command_plays_one_game_with_fixed_colours():
-    cmd = runner.fastchess_command("fastchess", ["-engine", "name=w"], ["-engine", "name=b"], "/tmp/g.pgn")
+    cmd = runner.fastchess_command("fastchess", ["-engine", "name=w"], ["-engine", "name=b"], "/tmp/e.jsonl")
     assert cmd[:5] == ["fastchess", "-engine", "name=w", "-engine", "name=b"]
     for flag, value in (("-rounds", "1"), ("-games", "1")):
         assert cmd[cmd.index(flag) + 1] == value
     assert "-noswap" in cmd
-    assert "timeleft=true" in cmd
+    assert cmd[cmd.index("-events") + 1] == "file=/tmp/e.jsonl"
 
 
 def test_command_uses_the_opening_when_there_is_one():
-    assert "-openings" not in runner.fastchess_command("fastchess", [], [], "/tmp/g.pgn")
-    cmd = runner.fastchess_command("fastchess", [], [], "/tmp/g.pgn", "/tmp/opening.epd")
+    assert "-openings" not in runner.fastchess_command("fastchess", [], [], "/tmp/e.jsonl")
+    cmd = runner.fastchess_command("fastchess", [], [], "/tmp/e.jsonl", "/tmp/opening.epd")
     assert cmd[cmd.index("-openings") + 1:] == ["file=/tmp/opening.epd", "format=epd"]
 
 
@@ -139,16 +70,83 @@ def test_openings_wrap_round_when_there_are_more_games_than_openings():
     assert {runner.opening_for(["a", "b"], "final", 1, n) for n in range(1, 21)} == {"a", "b"}
 
 
-def test_reads_a_game_that_started_from_an_opening():
-    pgn = FOOLS_MATE.replace("1. f3", "5. f3").replace("2. g4", "6. g4").replace(
-        '[Termination', '[SetUp "1"]\n[FEN "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 5"]\n[Termination')
-    result, how, out = runner.read_result(pgn, "ana-ana_bot", "ben-ben_bot")
-    assert (result, how) == ("0-1", "checkmate")
-    assert '[SetUp "1"]' in out and "KQkq - 0 5" in out and "5. f3" in out
+class FakeSandbox:
+    """A sandbox whose container is in `status`."""
+
+    def __init__(self, client, engine):
+        self.status = client
+        self.container = self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    def reload(self):
+        pass
+
+    def fastchess_args(self):
+        return ["-engine", "name=Zoe-bot", "cmd=docker"]
+
+
+def test_bots_are_named_after_their_colour():
+    assert runner.engine_args(FakeSandbox("running", None), "black") == ["-engine", "name=black", "cmd=docker"]
+
+
+@pytest.fixture
+def play(monkeypatch):
+    """runner.play with no Docker and no fastchess: each game ends the way `ends` says next."""
+    ends = []
+    bots = [SimpleNamespace(team_name=name, engine_name="bot") for name in ("Ana", "Ben")]
+
+    def go(status="running"):
+        return runner.play(status, *bots)
+
+    monkeypatch.setattr(runner.shutil, "which", lambda name: "fastchess")
+    monkeypatch.setattr(runner, "Sandbox", FakeSandbox)
+    monkeypatch.setattr(runner, "follow", lambda *args: ends.pop(0))
+    go.ends = ends
+    return go
+
+
+BLACK_FAILED = (Record(), "exited", 'Fatal; black engine startup failure: "no uciok"')
+WHITE_LOST = (Record(finished={"result": "0-1", "termination": "disconnect", "reason": "White disconnects"}),
+              "finished", "")
+
+
+def test_a_bot_that_crashes_loses(play):
+    play.ends[:] = [WHITE_LOST]
+    result, how, pgn = play()
+    assert (result, how) == ("0-1", "crashed or stopped responding")
+    assert '[White "Ana-bot"]' in pgn and "White disconnects" in pgn
+
+
+def test_a_bot_that_does_not_start_gets_another_chance(play):
+    play.ends[:] = [BLACK_FAILED, WHITE_LOST]
+    assert play()[0] == "0-1"
+
+
+def test_a_bot_that_never_starts_loses(play):
+    play.ends[:] = [BLACK_FAILED, BLACK_FAILED]
+    result, how, pgn = play()
+    assert (result, how) == ("1-0", "crashed or stopped responding")
+    assert '[Result "1-0"]' in pgn
+
+
+def test_a_lost_sandbox_is_not_the_bots_fault(play):
+    play.ends[:] = [WHITE_LOST]
+    with pytest.raises(runner.GameError, match="sandbox stopped"):
+        play("exited")
 
 
 class FakeConn:
     """Stands in for the games module's DB calls."""
+
+
+@pytest.fixture(autouse=True)
+def no_waiting(monkeypatch):
+    monkeypatch.setattr(runner, "RETRY_SECONDS", 0)
 
 
 @pytest.fixture
@@ -186,11 +184,50 @@ def test_run_once_runner_crash_is_an_error(db):
     assert db["error"] == (7, "runner crashed: docker went away")
 
 
-def test_pool_plays_games_at_the_same_time(monkeypatch):
-    import contextlib
-    import threading
-    import time
+def test_run_once_tries_again_before_giving_up(db):
+    db["engines"] = {1: "w", 2: "b"}
+    goes = [runner.GameError("docker is busy"), OSError("docker is busy"), ("1-0", "checkmate", "pgn")]
 
+    def flaky(w, b, fen):
+        go = goes.pop(0)
+        if isinstance(go, Exception):
+            raise go
+        return go
+
+    runner.run_once(FakeConn(), flaky)
+    assert db["saved"] == (7, "1-0", "checkmate", "pgn")
+    assert db["error"] is None
+
+
+def test_a_slot_outlives_an_error_nobody_expected(monkeypatch):
+    stop = threading.Event()
+    calls = []
+
+    def claim(conn):
+        calls.append(conn)
+        if len(calls) == 1:
+            raise RuntimeError("surprise")
+        stop.set()
+
+    monkeypatch.setattr(stop, "wait", lambda seconds: None)
+    monkeypatch.setattr(runner.games, "connect", lambda: contextlib.nullcontext("conn"))
+    monkeypatch.setattr(runner.games, "requeue_stale", lambda conn, minutes: 0)
+    monkeypatch.setattr(runner.games, "claim_next", claim)
+    runner.run_worker(None, False, stop)
+    assert len(calls) == 2
+
+
+def test_clean_up_requeues_every_running_game(monkeypatch):
+    removed, minutes = [], []
+    box = SimpleNamespace(remove=lambda force: removed.append(force))
+    client = SimpleNamespace(containers=SimpleNamespace(list=lambda **kw: [box, box]))
+    monkeypatch.setattr(runner.games, "connect", lambda: contextlib.nullcontext("conn"))
+    monkeypatch.setattr(runner.games, "requeue_stale", lambda conn, m: minutes.append(m) or 2)
+    runner.clean_up(client)
+    assert (removed, minutes) == ([True, True], [0])
+
+
+def test_pool_plays_games_at_the_same_time(monkeypatch):
     queue = [runner.games.Claimed(i, 1, 2, "round_robin", i, 1) for i in range(1, 9)]
     lock = threading.Lock()
     saved, live, peak = [], [0], [0]
