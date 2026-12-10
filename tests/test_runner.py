@@ -96,13 +96,64 @@ def test_command_plays_one_game_with_fixed_colours():
     assert "timeleft=true" in cmd
 
 
+def test_command_uses_the_opening_when_there_is_one():
+    assert "-openings" not in runner.fastchess_command("fastchess", [], [], "/tmp/g.pgn")
+    cmd = runner.fastchess_command("fastchess", [], [], "/tmp/g.pgn", "/tmp/opening.epd")
+    assert cmd[cmd.index("-openings") + 1:] == ["file=/tmp/opening.epd", "format=epd"]
+
+
+def test_bundled_openings_are_distinct_and_white_moves_first():
+    fens = runner.load_openings(str(Path(runner.__file__).with_name("openings.epd")))
+    assert len({fen.split()[0] for fen in fens}) == len(fens) >= 20
+    for fen in fens:
+        board = chess.Board(fen)
+        assert board.is_valid() and not board.is_check() and not board.is_game_over()
+        assert (board.turn, board.fullmove_number) == (chess.WHITE, 5)
+
+
+def test_no_openings_file_means_the_normal_start():
+    assert runner.load_openings("") == []
+    assert runner.opening_for([], "round_robin", 1, 1) is None
+
+
+@pytest.mark.parametrize(("text", "error"), [("", "no openings"), ("8/8/8/8/8/8/8/8 w - -\n", "invalid opening")])
+def test_bad_openings_file_is_refused(tmp_path, text, error):
+    path = tmp_path / "bad.epd"
+    path.write_text(text)
+    with pytest.raises(ValueError, match=error):
+        runner.load_openings(str(path))
+
+
+def test_each_opening_is_played_once_with_each_colour():
+    fens = [f"fen{i}" for i in range(31)]
+    for slot in range(1, 67):  # 12 players, 6 games a pair
+        picks = [runner.opening_for(fens, "round_robin", slot, n) for n in range(1, 7)]
+        assert picks[0] == picks[1] and picks[2] == picks[3] and picks[4] == picks[5]
+        assert len(set(picks)) == 3
+        assert picks == [runner.opening_for(fens, "round_robin", slot, n) for n in range(1, 7)]  # a rerun is the same
+    first = {runner.opening_for(fens, "round_robin", slot, 1) for slot in range(1, 67)}
+    assert len(first) > 15  # the pairs don't all get the same one
+
+
+def test_openings_wrap_round_when_there_are_more_games_than_openings():
+    assert {runner.opening_for(["a", "b"], "final", 1, n) for n in range(1, 21)} == {"a", "b"}
+
+
+def test_reads_a_game_that_started_from_an_opening():
+    pgn = FOOLS_MATE.replace("1. f3", "5. f3").replace("2. g4", "6. g4").replace(
+        '[Termination', '[SetUp "1"]\n[FEN "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 5"]\n[Termination')
+    result, how, out = runner.read_result(pgn, "ana-ana_bot", "ben-ben_bot")
+    assert (result, how) == ("0-1", "checkmate")
+    assert '[SetUp "1"]' in out and "KQkq - 0 5" in out and "5. f3" in out
+
+
 class FakeConn:
     """Stands in for the games module's DB calls."""
 
 
 @pytest.fixture
 def db(monkeypatch):
-    state = {"queue": [(7, 1, 2)], "engines": {}, "saved": None, "error": None}
+    state = {"queue": [runner.games.Claimed(7, 1, 2, "round_robin", 4, 3)], "engines": {}, "saved": None, "error": None}
     monkeypatch.setattr(runner.games, "claim_next", lambda conn: state["queue"].pop(0) if state["queue"] else None)
     monkeypatch.setattr(runner.games, "engine_for", lambda conn, pid: state["engines"].get(pid))
     monkeypatch.setattr(runner.games, "save_played", lambda conn, gid, *row: state.update(saved=(gid, *row)))
@@ -112,21 +163,22 @@ def db(monkeypatch):
 
 def test_run_once_saves_a_played_game(db):
     db["engines"] = {1: "white bot", 2: "black bot"}
-    assert runner.run_once(FakeConn(), lambda w, b: ("1-0", "checkmate", f"{w} v {b}")) is True
-    assert db["saved"] == (7, "1-0", "checkmate", "white bot v black bot")
-    assert runner.run_once(FakeConn(), lambda w, b: None) is False
+    assert runner.run_once(FakeConn(), lambda w, b, fen: ("1-0", "checkmate", f"{w} v {b} from {fen}")) is True
+    fen = runner.opening_for(runner.load_openings(runner.OPENINGS_FILE), "round_robin", 4, 3)
+    assert db["saved"] == (7, "1-0", "checkmate", f"white bot v black bot from {fen}")
+    assert runner.run_once(FakeConn(), lambda w, b, fen: None) is False
 
 
 def test_run_once_missing_engine_is_an_error(db):
     db["engines"] = {1: "white bot"}
-    runner.run_once(FakeConn(), lambda w, b: pytest.fail("should not play"))
+    runner.run_once(FakeConn(), lambda w, b, fen: pytest.fail("should not play"))
     assert db["error"] == (7, "no engine for participant 2")
 
 
 def test_run_once_runner_crash_is_an_error(db):
     db["engines"] = {1: "w", 2: "b"}
 
-    def boom(w, b):
+    def boom(w, b, fen):
         raise OSError("docker went away")
 
     runner.run_once(FakeConn(), boom)
@@ -139,7 +191,7 @@ def test_pool_plays_games_at_the_same_time(monkeypatch):
     import threading
     import time
 
-    queue = [(i, 1, 2) for i in range(1, 9)]
+    queue = [runner.games.Claimed(i, 1, 2, "round_robin", i, 1) for i in range(1, 9)]
     lock = threading.Lock()
     saved, live, peak = [], [0], [0]
 
@@ -154,7 +206,7 @@ def test_pool_plays_games_at_the_same_time(monkeypatch):
     monkeypatch.setattr(runner.games, "save_played", lambda conn, gid, *row: saved.append(gid))
 
     def make_play():
-        def play(w, b):
+        def play(w, b, fen):
             with lock:
                 live[0] += 1
                 peak[0] = max(peak[0], live[0])

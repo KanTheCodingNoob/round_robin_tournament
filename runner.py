@@ -20,15 +20,18 @@ safe across threads and across separate runner processes or machines.
     uv run runner.py                 # one game at a time
     uv run runner.py --once          # each slot plays at most one game, then exit
 
-Settings (.env): DB_URI, FASTCHESS_BIN, TIME_CONTROL, OPENINGS_FILE,
-OPENINGS_FORMAT, plus PARALLEL (default 1), GAME_TIMEOUT (seconds, default
-900), STALE_MINUTES (default 30) and POLL_SECONDS (default 2).
+Settings (.env): DB_URI, FASTCHESS_BIN, TIME_CONTROL, OPENINGS_FILE (default
+openings.epd; empty for the normal starting position), plus PARALLEL (default
+1), GAME_TIMEOUT (seconds, default 900), STALE_MINUTES (default 30) and
+POLL_SECONDS (default 2).
 """
 
 import argparse
+import functools
 import io
 import logging
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -43,11 +46,12 @@ import psycopg
 
 import games
 from engines import Engine
-from main import FASTCHESS_BIN, OPENINGS_FILE, OPENINGS_FORMAT, TIME_CONTROL, Sandbox, display_name
+from main import FASTCHESS_BIN, TIME_CONTROL, Sandbox, display_name
 
 GAME_TIMEOUT = int(os.getenv("GAME_TIMEOUT", "900"))
 STALE_MINUTES = int(os.getenv("STALE_MINUTES", "30"))
 POLL_SECONDS = float(os.getenv("POLL_SECONDS", "2"))
+OPENINGS_FILE = os.getenv("OPENINGS_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "openings.epd"))
 
 log = logging.getLogger("runner")
 
@@ -57,10 +61,46 @@ class GameError(Exception):
 
 
 # --------------------------------------------------------------------------- #
+# openings
+# --------------------------------------------------------------------------- #
+
+@functools.cache
+def load_openings(path: str) -> list[str]:
+    """The FENs in an EPD file, one position per line. [] for no file."""
+    if not path:
+        return []
+    with open(path, encoding="utf-8") as f:
+        boards = [chess.Board.from_epd(line)[0] for line in f if line.strip()]
+    if not boards:
+        raise ValueError(f"no openings in {path}")
+    for board in boards:
+        if not board.is_valid():
+            raise ValueError(f"invalid opening in {path}: {board.fen()}")
+    return [board.fen() for board in boards]
+
+
+def opening_for(fens: list[str], stage: str, slot: int, game_no: int) -> str | None:
+    """Which position a game starts from.
+
+    Without this, two bots that always pick the same move replay the same game
+    every time they meet. A match's games 1 and 2 share an opening with colours
+    swapped, 3 and 4 share the next, and so on, so neither bot gets the better
+    side of one. It depends only on the match and the game number, so a game
+    that is rerun starts from the same position. (fastchess's own order=random
+    would draw again for every game, because each game is its own process.)
+    """
+    if not fens:
+        return None
+    order = random.Random(f"{stage} {slot}").sample(fens, len(fens))
+    return order[(game_no - 1) // 2 % len(order)]
+
+
+# --------------------------------------------------------------------------- #
 # fastchess
 # --------------------------------------------------------------------------- #
 
-def fastchess_command(fastchess: str, white_args: list[str], black_args: list[str], pgn_path: str) -> list[str]:
+def fastchess_command(fastchess: str, white_args: list[str], black_args: list[str], pgn_path: str,
+                      opening_path: str | None = None) -> list[str]:
     """One game. The first engine plays white; -noswap keeps it that way."""
     cmd = [
         fastchess, *white_args, *black_args,
@@ -71,8 +111,8 @@ def fastchess_command(fastchess: str, white_args: list[str], black_args: list[st
         "-concurrency", "1",
         "-pgnout", f"file={pgn_path}", "timeleft=true",
     ]
-    if OPENINGS_FILE:
-        cmd += ["-openings", f"file={os.path.abspath(OPENINGS_FILE)}", f"format={OPENINGS_FORMAT}", "order=random"]
+    if opening_path:
+        cmd += ["-openings", f"file={opening_path}", "format=epd"]
     return cmd
 
 
@@ -143,8 +183,8 @@ def read_result(pgn_text: str, white_name: str, black_name: str) -> tuple[str, s
 # one game
 # --------------------------------------------------------------------------- #
 
-def play(client: docker.DockerClient, white: Engine, black: Engine) -> tuple[str, str, str]:
-    """Play white v black in two sandboxes. Returns (result, termination, pgn)."""
+def play(client: docker.DockerClient, white: Engine, black: Engine, fen: str | None = None) -> tuple[str, str, str]:
+    """Play white v black in two sandboxes, from `fen` if given. Returns (result, termination, pgn)."""
     fastchess = shutil.which(FASTCHESS_BIN)
     if fastchess is None:
         raise GameError(f"fastchess not found ('{FASTCHESS_BIN}')")
@@ -156,7 +196,13 @@ def play(client: docker.DockerClient, white: Engine, black: Engine) -> tuple[str
         except Exception as exc:  # missing binary, SHA mismatch, Docker error
             raise GameError(f"sandbox failed: {exc}") from exc
         pgn_path = os.path.join(tmp, "game.pgn")
-        cmd = fastchess_command(fastchess, sandboxes[0].fastchess_args(), sandboxes[1].fastchess_args(), pgn_path)
+        opening_path = None
+        if fen:
+            opening_path = os.path.join(tmp, "opening.epd")
+            with open(opening_path, "w") as f:
+                f.write(fen + "\n")
+        cmd = fastchess_command(fastchess, sandboxes[0].fastchess_args(), sandboxes[1].fastchess_args(), pgn_path,
+                                opening_path)
         log.info("running: %s", " ".join(cmd))
         try:
             # cwd=tmp so fastchess's autosaved config.json doesn't pile up here.
@@ -176,14 +222,15 @@ def run_once(conn, play_fn) -> bool:
     claimed = games.claim_next(conn)
     if claimed is None:
         return False
-    game_id, white_id, black_id = claimed
+    game_id, white_id, black_id = claimed.id, claimed.white_id, claimed.black_id
     log.info("game %s: claimed", game_id)
     try:
         white, black = games.engine_for(conn, white_id), games.engine_for(conn, black_id)
         missing = [str(pid) for pid, e in ((white_id, white), (black_id, black)) if e is None]
         if missing:
             raise GameError(f"no engine for participant {', '.join(missing)}")
-        result, how, pgn = play_fn(white, black)
+        fen = opening_for(load_openings(OPENINGS_FILE), claimed.stage, claimed.slot, claimed.game_no)
+        result, how, pgn = play_fn(white, black, fen)
     except GameError as exc:
         log.warning("game %s: error: %s", game_id, exc)
         games.save_error(conn, game_id, str(exc))
@@ -242,7 +289,7 @@ def run_pool(parallel: int, once: bool, make_play) -> None:
 def docker_play():
     """A play function with its own Docker client, one per game slot."""
     client = docker.from_env()
-    return lambda white, black: play(client, white, black)
+    return lambda white, black, fen: play(client, white, black, fen)
 
 
 def main() -> None:
@@ -256,6 +303,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(threadName)s %(levelname)s %(message)s")
 
     docker.from_env().ping()  # fail fast if Docker isn't running
+    log.info("%s opening(s) from %s", len(load_openings(OPENINGS_FILE)), OPENINGS_FILE or "nowhere")
     log.info("playing up to %s game(s) at once", args.parallel)
     run_pool(args.parallel, args.once, docker_play)
 

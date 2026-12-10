@@ -16,6 +16,7 @@ The backend stores naive UTC timestamps, so every time written here is
 """
 
 import os
+from typing import NamedTuple
 
 import psycopg
 from dotenv import load_dotenv
@@ -35,10 +36,22 @@ def connect() -> psycopg.Connection:
     return psycopg.connect(DB_URI)
 
 
-def claim_next(conn: psycopg.Connection) -> tuple[int, int, int] | None:
+class Claimed(NamedTuple):
+    """A game this runner has taken. stage, slot and game_no say which match it
+    belongs to and which game of that match it is (see `opening_for` in runner.py)."""
+
+    id: int
+    white_id: int
+    black_id: int
+    stage: str
+    slot: int
+    game_no: int
+
+
+def claim_next(conn: psycopg.Connection) -> Claimed | None:
     """Take the oldest scheduled game. Safe with several runners at once.
 
-    Returns (game_id, white_id, black_id), or None if nothing is waiting.
+    Returns None if nothing is waiting.
     """
     with conn.transaction(), conn.cursor() as cur:
         cur.execute(
@@ -46,10 +59,11 @@ def claim_next(conn: psycopg.Connection) -> tuple[int, int, int] | None:
             UPDATE games SET status = 'running', started_at = {UTC_NOW}
             WHERE id = (SELECT id FROM games WHERE status = 'scheduled'
                         ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
-            RETURNING id, white_id, black_id
+            RETURNING id, white_id, black_id, stage, slot, game_no
             """
         )
-        return cur.fetchone()
+        row = cur.fetchone()
+    return Claimed(*row) if row else None
 
 
 def engine_for(conn: psycopg.Connection, participant_id: int) -> Engine | None:
