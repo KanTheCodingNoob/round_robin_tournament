@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import chess
+import psycopg
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -195,6 +196,29 @@ def test_run_once_tries_again_before_giving_up(db):
         return go
 
     runner.run_once(FakeConn(), flaky)
+    assert db["saved"] == (7, "1-0", "checkmate", "pgn")
+    assert db["error"] is None
+
+
+def test_a_result_is_not_lost_when_the_database_restarts(db, monkeypatch):
+    db["engines"] = {1: "w", 2: "b"}
+    down = [psycopg.errors.AdminShutdown("shutting down"), psycopg.OperationalError("still starting")]
+    connections = []
+
+    def connect():
+        connections.append("new")
+        if len(connections) == 1:
+            raise down[1]
+        return contextlib.nullcontext("new connection")
+
+    def save(conn, *row):
+        if conn != "new connection":
+            raise down[0]
+        db["saved"] = row
+
+    monkeypatch.setattr(runner.games, "connect", connect)
+    monkeypatch.setattr(runner.games, "save_played", save)
+    runner.run_once(FakeConn(), lambda w, b, fen: ("1-0", "checkmate", "pgn"))
     assert db["saved"] == (7, "1-0", "checkmate", "pgn")
     assert db["error"] is None
 

@@ -197,6 +197,24 @@ def keep_trying(play_fn, white: Engine, black: Engine, fen: str | None) -> tuple
             time.sleep(RETRY_SECONDS)
 
 
+def in_database(conn, action, *args):
+    """Run `action(conn, ...)`, waiting for the database if it goes down.
+
+    A game that has been claimed stays `running` until its result is saved, so
+    giving up here would hold up the round until STALE_MINUTES have passed.
+    """
+    while True:
+        try:
+            if conn:
+                return action(conn, *args)
+            with games.connect() as fresh:
+                return action(fresh, *args)
+        except (psycopg.OperationalError, psycopg.InterfaceError) as exc:
+            log.warning("database error, trying again in %s s: %s", RETRY_SECONDS, exc)
+            time.sleep(RETRY_SECONDS)
+            conn = None
+
+
 def run_once(conn, play_fn) -> bool:
     """Play at most one game. Returns False when nothing was waiting."""
     claimed = games.claim_next(conn)
@@ -205,7 +223,7 @@ def run_once(conn, play_fn) -> bool:
     game_id, white_id, black_id = claimed.id, claimed.white_id, claimed.black_id
     log.info("game %s: claimed", game_id)
     try:
-        white, black = games.engine_for(conn, white_id), games.engine_for(conn, black_id)
+        white, black = (in_database(conn, games.engine_for, pid) for pid in (white_id, black_id))
         missing = [str(pid) for pid, e in ((white_id, white), (black_id, black)) if e is None]
         if missing:
             raise GameError(f"no engine for participant {', '.join(missing)}")
@@ -213,13 +231,13 @@ def run_once(conn, play_fn) -> bool:
         result, how, pgn = keep_trying(play_fn, white, black, fen)
     except GameError as exc:
         log.warning("game %s: error: %s", game_id, exc)
-        games.save_error(conn, game_id, str(exc))
+        in_database(conn, games.save_error, game_id, str(exc))
         return True
     except Exception as exc:
         log.exception("game %s: crashed", game_id)
-        games.save_error(conn, game_id, f"runner crashed: {exc}")
+        in_database(conn, games.save_error, game_id, f"runner crashed: {exc}")
         return True
-    games.save_played(conn, game_id, result, how, pgn)
+    in_database(conn, games.save_played, game_id, result, how, pgn)
     log.info("game %s: %s (%s)", game_id, result, how)
     return True
 
