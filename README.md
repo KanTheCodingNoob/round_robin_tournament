@@ -8,7 +8,8 @@ reusing the `Sandbox` from `main.py`:
 1. claim the oldest `scheduled` game (`FOR UPDATE SKIP LOCKED`, so several
    runners can run side by side)
 2. find both bots in `engines` (`team_name` = the participant's first name)
-3. run fastchess for that one game, colours as scheduled (`-noswap`)
+3. run fastchess for that one game, colours as scheduled (`-noswap`), from one
+   of the positions in `openings.epd`
 4. write `result`, `termination` and `pgn` back and set `status = 'played'`;
    the Stockfish grader then picks it up
 
@@ -34,6 +35,21 @@ Needs `DB_URI` pointing at the backend's Postgres, and must run on the same
 machine as the backend's build worker, because `engines.binary_path` is a
 local path. Other settings: `PARALLEL`, `FASTCHESS_BIN`, `TIME_CONTROL`, `OPENINGS_FILE`,
 `GAME_TIMEOUT` (default 900 s), `STALE_MINUTES` (30), `POLL_SECONDS` (2).
+
+### Openings
+
+`openings.epd` has 31 well known openings, four moves in, White to move. They are
+all close to level: Stockfish gives White between 0.0 and +0.6. Without them, two
+bots that always pick the same move play the same game every time they meet.
+
+A match's games 1 and 2 use the same opening with colours swapped, games 3 and 4
+the next one, and so on, so neither bot gets the better side. The choice depends
+only on the match and game number, so a rerun game starts from the same position.
+
+Bots get `position fen <fen> moves ...` instead of `position startpos moves ...`.
+To use another list, point `OPENINGS_FILE` at an EPD file. To start from the
+normal position, set it to nothing (`OPENINGS_FILE=`). `main.py` is separate: it
+only uses openings if `OPENINGS_FILE` is set.
 
 `sql_files/tournament.sql` no longer drops tables, so it is safe to run after
 bots have been uploaded.
