@@ -13,10 +13,23 @@ reusing the `Sandbox` from `main.py`:
 4. write `result`, `termination` and `pgn` back and set `status = 'played'`;
    the Stockfish grader then picks it up
 
-A bot that crashes, times out or plays an illegal move just loses. `error` is
-only for games that could not be run (missing bot, Docker or fastchess
-failure); an admin can rerun those from the dashboard. Games left `running` by
-a runner that died go back in the queue after `STALE_MINUTES`.
+A bot that crashes, hangs, floods its output, times out or plays an illegal move
+just loses. `error` is only for games that could not be run (missing bot, Docker
+or fastchess failure), and only after three tries; an admin can rerun those from
+the dashboard. Games left `running` by a runner that died go back in the queue
+after `STALE_MINUTES`, or as soon as it starts again with `ONLY_RUNNER=1`, which
+also removes the sandboxes it left behind. Only set that when no other runner
+uses the same database or machine.
+
+### Who won (referee.py)
+
+The result comes from fastchess's event stream (`-events`), not its PGN. When a
+bot crashes or hangs, fastchess stops without writing that game to the PGN at
+all, and a bot that keeps printing without moving is never timed out. So
+`referee.py` follows the stream, stops a game whose bot is stuck or has made
+fastchess use too much memory, and writes the PGN itself, with the clocks for the
+replay. `OVERTIME_S` (default 60) is how long past its clock a bot may go on, and
+`MAX_FASTCHESS_MB` (512) is the memory limit.
 
 ```
 uv run runner.py --parallel 16   # 16 games at once (the event's round robin)
@@ -34,7 +47,8 @@ next knockout game once the previous result is in. For 1140 games in ~40 min,
 Needs `DB_URI` pointing at the backend's Postgres, and must run on the same
 machine as the backend's build worker, because `engines.binary_path` is a
 local path. Other settings: `PARALLEL`, `FASTCHESS_BIN`, `TIME_CONTROL`, `OPENINGS_FILE`,
-`GAME_TIMEOUT` (default 900 s), `STALE_MINUTES` (30), `POLL_SECONDS` (2).
+`GAME_TIMEOUT` (default 900 s), `STALE_MINUTES` (30), `POLL_SECONDS` (2),
+`ONLY_RUNNER` (off).
 
 ### Openings
 

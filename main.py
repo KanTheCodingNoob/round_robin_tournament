@@ -136,7 +136,9 @@ class Sandbox:
 
     def fastchess_args(self) -> list[str]:
         """The `-engine ...` arguments fastchess needs to drive this sandbox."""
-        docker_args = ["exec", "-i", self.container.name, *self.inner_command()]
+        # -w /tmp: the directory bots run in when they are checked at upload, and the
+        # only kind nobody can write to. Anywhere else, a bot that opens a log file crashes.
+        docker_args = ["exec", "-i", "-w", "/tmp", self.container.name, *self.inner_command()]
         return [
             "-engine",
             f"name={display_name(self.engine)}",
