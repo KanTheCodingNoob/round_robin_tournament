@@ -1,9 +1,11 @@
 import hashlib
 import io
+import logging
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import urllib.request
 import uuid
@@ -28,6 +30,12 @@ OPENINGS_FILE = os.getenv("OPENINGS_FILE")  # optional .epd/.pgn opening book
 OPENINGS_FORMAT = os.getenv("OPENINGS_FORMAT", "epd")
 PGN_OUT = os.getenv("PGN_OUT", "tournament.pgn")
 SANDBOX_DIR = "/tmp/engine"
+# relay.py freezes a bot while it waits for its opponent (runner.py only: main.py
+# runs several games in one container, so freezing it would stop the others too).
+RELAY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "relay.py")
+FREEZE_FILE = re.compile(r"/sys/fs/cgroup(/[\w.@:-]+)+/cgroup\.freeze")
+
+log = logging.getLogger("sandbox")
 
 DEFAULT_IMAGE = "python:3.12-slim"
 IMAGE_BY_LANGUAGE = {
@@ -72,10 +80,12 @@ class Sandbox:
     downloaded on the host, SHA-verified, then copied into the container.
     """
 
-    def __init__(self, client: docker.DockerClient, engine: Engine):
+    def __init__(self, client: docker.DockerClient, engine: Engine, freeze_idle: bool = False):
         self.client = client
         self.engine = engine
         self.container = None
+        self.freeze_idle = freeze_idle
+        self.freeze_path = None  # the container's cgroup.freeze, once it is ours to write
         self.binary_name = (
             os.path.basename(urlparse(engine.binary_path).path) or "engine"
         )
@@ -97,6 +107,8 @@ class Sandbox:
             security_opt=["no-new-privileges"],
         )
         self._install_binary()
+        if self.freeze_idle:
+            self.freeze_path = self._take_freezer()
         return self
 
     def __exit__(self, *exc):
@@ -104,6 +116,37 @@ class Sandbox:
             try:
                 self.container.remove(force=True)
             except docker.errors.APIError:
+                pass
+
+    def _take_freezer(self) -> str | None:
+        """Make the container's cgroup.freeze ours to write, for relay.py.
+
+        Only root can write it, so this asks sudo once per sandbox. None if that
+        can't be done: the game is then played without freezing.
+        """
+        try:
+            self.container.reload()
+            pid = self.container.attrs["State"]["Pid"]
+            with open(f"/proc/{pid}/cgroup") as f:
+                cgroup = next(line[3:].strip() for line in f if line.startswith("0::"))
+            path = f"/sys/fs/cgroup{cgroup}/cgroup.freeze"
+            if not FREEZE_FILE.fullmatch(path) or ".." in path.split("/"):
+                raise ValueError(f"unexpected cgroup {cgroup!r}")
+            subprocess.run(["sudo", "-n", "chown", str(os.getuid()), path], check=True, capture_output=True,
+                           stdin=subprocess.DEVNULL, timeout=30)
+            return path
+        except (OSError, KeyError, StopIteration, ValueError, subprocess.SubprocessError,
+                docker.errors.APIError) as exc:
+            log.warning("%s plays without freezing: %s", self.engine.engine_name, exc)
+            return None
+
+    def thaw(self) -> None:
+        """Undo a freeze relay.py left behind, say if fastchess killed it."""
+        if self.freeze_path:
+            try:
+                with open(self.freeze_path, "w") as f:
+                    f.write("0")
+            except OSError:
                 pass
 
     def _install_binary(self):
@@ -139,10 +182,13 @@ class Sandbox:
         # -w /tmp: the directory bots run in when they are checked at upload, and the
         # only kind nobody can write to. Anywhere else, a bot that opens a log file crashes.
         docker_args = ["exec", "-i", "-w", "/tmp", self.container.name, *self.inner_command()]
+        cmd = "docker"
+        if self.freeze_path:
+            cmd, docker_args = sys.executable, [RELAY, self.freeze_path, "docker", *docker_args]
         return [
             "-engine",
             f"name={display_name(self.engine)}",
-            "cmd=docker",
+            f"cmd={cmd}",
             "args=" + " ".join(docker_args),
             "proto=uci",
         ]

@@ -53,6 +53,8 @@ GAME_TIMEOUT = int(os.getenv("GAME_TIMEOUT", "900"))
 STALE_MINUTES = int(os.getenv("STALE_MINUTES", "30"))
 POLL_SECONDS = float(os.getenv("POLL_SECONDS", "2"))
 ONLY_RUNNER = os.getenv("ONLY_RUNNER", "") == "1"
+# Freeze each bot while its opponent thinks (relay.py). FREEZE_IDLE=0 turns it off.
+FREEZE_IDLE = os.getenv("FREEZE_IDLE", "1") == "1"
 TRIES = 3          # how often to try a game that can't be run
 RETRY_SECONDS = 5  # and how long to wait in between
 OPENINGS_FILE = os.getenv("OPENINGS_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "openings.epd"))
@@ -135,7 +137,7 @@ def play_once(client: docker.DockerClient, white: Engine, black: Engine, fen: st
         raise GameError(f"fastchess not found ('{FASTCHESS_BIN}')")
     with ExitStack() as stack, tempfile.TemporaryDirectory(prefix="game-") as tmp:
         try:
-            sandboxes = [stack.enter_context(Sandbox(client, e)) for e in (white, black)]
+            sandboxes = [stack.enter_context(Sandbox(client, e, freeze_idle=FREEZE_IDLE)) for e in (white, black)]
         except Exception as exc:  # missing binary, SHA mismatch, Docker error
             raise GameError(f"sandbox failed: {exc}") from exc
         opening_path = None
@@ -149,6 +151,8 @@ def play_once(client: docker.DockerClient, white: Engine, black: Engine, fen: st
         log.info("running: %s", " ".join(cmd))
         # cwd=tmp so fastchess's autosaved config.json doesn't pile up here.
         record, why, output = follow(cmd, tmp, events_path, GAME_TIMEOUT)
+        for sandbox in sandboxes:
+            sandbox.thaw()
         check_alive(sandboxes)
     result, how, reason = decide(record, why, output)
     shown, pgn = write_pgn(record, display_name(white), display_name(black), result, how, reason)

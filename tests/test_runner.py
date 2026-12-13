@@ -74,7 +74,7 @@ def test_openings_wrap_round_when_there_are_more_games_than_openings():
 class FakeSandbox:
     """A sandbox whose container is in `status`."""
 
-    def __init__(self, client, engine):
+    def __init__(self, client, engine, freeze_idle=False):
         self.status = client
         self.container = self
 
@@ -85,6 +85,9 @@ class FakeSandbox:
         pass
 
     def reload(self):
+        pass
+
+    def thaw(self):
         pass
 
     def fastchess_args(self):
