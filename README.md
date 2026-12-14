@@ -50,6 +50,21 @@ local path. Other settings: `PARALLEL`, `FASTCHESS_BIN`, `TIME_CONTROL`, `OPENIN
 `GAME_TIMEOUT` (default 900 s), `STALE_MINUTES` (30), `POLL_SECONDS` (2),
 `ONLY_RUNNER` (off).
 
+### Freezing a bot while it waits (relay.py)
+
+A bot could keep searching after it sends `bestmove`, on its opponent's time:
+free thinking time for it, and with 16 games on 16 cores, CPU taken from the
+other games. So each bot runs behind `relay.py`, which freezes the bot's whole
+container (the cgroup freezer) as soon as it has answered what fastchess asked
+(`bestmove` to `go`, `readyok` to `isready`, `uciok` to `uci`) and thaws it
+before passing on anything else. Each write takes microseconds, so it costs
+the bot nothing on its clock, and everything else passes through unchanged.
+
+Only root can write a container's `cgroup.freeze`, so the runner runs
+`sudo -n chown <its uid>` on it once per sandbox. Without passwordless sudo (or
+with `FREEZE_IDLE=0`) the game is played without the relay, as before, and the
+log says so. `main.py` never freezes: it runs several games in one container.
+
 ### Openings
 
 `openings.epd` has 31 well known openings, four moves in, White to move. They are
